@@ -36,6 +36,7 @@ export const Config = z.object({
   notifyOn: z.boolean().default(true).volatile(),
   toolbarOn: z.boolean().default(true).volatile(),
   autoWakeOn: z.boolean().default(false).volatile(),
+  promptOn: z.boolean().default(true).volatile(),
   // task notifications
   mode: z.union(['background', 'always', 'never']).default('background').volatile(),
   subagent: z.boolean().default(false).volatile(),
@@ -56,6 +57,8 @@ export const Config = z.object({
   // citation corner marks (system-prompt injection, off by default)
   citeOn: z.boolean().default(false).volatile(),
   citeFormat: z.union(['superscript', 'numeric', 'text']).default('superscript').volatile(),
+  // external-vision bridge placement: floating bubble bottom-right, or a bar above
+  // the composer
 })
 
 // Services used by the host half.

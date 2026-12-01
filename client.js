@@ -16,7 +16,12 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect } = React
+    const { useState, useEffect, useRef } = React
+    // react-dom is provided by the Harness module table (used by its own
+    // notification/approval components). Guard it so a missing module never
+    // kills the whole bundle: PromptPicker falls back to an inline menu.
+    let ReactDOM = null
+    try { ReactDOM = require('react-dom') } catch (_) { ReactDOM = null }
 
     // =====================================================================
     // notification helpers
@@ -31,6 +36,22 @@ window.__ModuleLoader__.load({
     let jumpToSession = () => {}
     let notifyJumpOn = () => true
     const liveNotifications = new Set()
+
+    // =====================================================================
+    // Prompt library (localStorage-backed; prompt body never leaves browser)
+    // =====================================================================
+    const PROMPTS_KEY = 'dsh-toolbox.prompts'
+    let promptsRevision = 0
+    const readPrompts = () => {
+      try {
+        const raw = JSON.parse(localStorage.getItem(PROMPTS_KEY) || '[]')
+        return Array.isArray(raw) ? raw.filter(p => p && typeof p === 'object' && typeof p.text === 'string') : []
+      } catch (_) { return [] }
+    }
+    const writePrompts = (list) => {
+      try { localStorage.setItem(PROMPTS_KEY, JSON.stringify(list)); promptsRevision += 1; return true }
+      catch (_) { return false }
+    }
 
     // =====================================================================
     // Ctrl+click a generated / referenced file to open it in the OS default
@@ -312,24 +333,6 @@ window.__ModuleLoader__.load({
     const AWAIT_KEY = 'dsh-toolbox.awaitNotify'
     let awaitNotifyOn = () => true
     // ---------------------------------------------------------------------
-    // External vision bridge (manual, no API key).
-    // The web chat sites have no free API, and automating them breaks both
-    // their terms and their DOM. So we automate only the boring half: build
-    // the prompt, open the site, read the answer back, drop it in the composer.
-    // ---------------------------------------------------------------------
-    const BRIDGE_SITES = [
-      { key: 'chatgpt', label: 'ChatGPT', url: 'https://chatgpt.com/' },
-      { key: 'deepseek', label: 'DeepSeek', url: 'https://chat.deepseek.com/' },
-      { key: 'qwen', label: '千问', url: 'https://www.tongyi.com/' },
-      { key: 'doubao', label: '豆包', url: 'https://www.doubao.com/chat/' },
-    ]
-    const BRIDGE_PROMPTS = {
-      general: '请仔细看这张图：先用一两句话说明它是什么，再列出关键信息。人名、地名、数字、编号保持原样，不要概括，看不清就直说看不清。',
-      exam: '这是我拍的一张试卷/手写作答照片。请先逐题提取题干与手写答案，再指出错处并给出正确解法；看不清的字用 □ 标出并说明不确定，不要猜。',
-      extract: '请把这张图里的文字逐字转录出来，保留原有换行与层级；表格用 Markdown 表格还原。看不清的字符用 □ 代替，不要补全。',
-      chart: '请读出这张图表的数据并整理成 Markdown 表格，注明单位、坐标轴范围，以及图上出现的标题与来源文字。',
-      error: '这是我遇到的报错截图。请读出完整报错文本（原文照抄），判断出错环节，再给出可执行的修复步骤。',
-    }
     function getAwaitNotifyOn() { try { return localStorage.getItem(AWAIT_KEY) !== 'off' } catch (_) { return true } }
     function setAwaitNotifyOn(v) { try { localStorage.setItem(AWAIT_KEY, v ? 'on' : 'off') } catch (_) {} }
     const awaitNotifiedKeys = new Set()
@@ -480,13 +483,30 @@ window.__ModuleLoader__.load({
       if (!id) return
       if (summary.origin === 'subagent' || summary.parentId || summary.parentSessionId) subagentIds.add(id)
     }
+    // Wired in apply(); needed because autoNotify has no ctx of its own.
+    let notifyCtx = null
+    // The Session the user is actually looking at, judged the way DSH judges it
+    // (retainedBy.mainView > 0). null when the page shows no conversation.
+    function currentViewSessionId() {
+      try {
+        const byId = notifyCtx.get('sessions').list.getSnapshot().byId
+        for (const id of Object.keys(byId)) {
+          const row = byId[id]
+          if (row && row.retainedBy && row.retainedBy.mainView > 0) return id
+        }
+      } catch (_) {}
+      return null
+    }
     function autoNotify(sessionId, title, body, settings, kind) {
       const mode = settings && settings.mode ? settings.mode : 'background'
       const subagentOn = !!(settings && settings.subagent)
       if (mode === 'never') return 'disabled'
       if (subagentIds.has(sessionId) && !subagentOn) return 'subagent-off'
       if (mode === 'always') return fireNotification(title, body, sessionId, kind)
-      if (!isBackgrounded()) return 'foreground'
+      // "background" means *the user cannot see this Session*, not *the window has
+      // no focus*. A Session that finished while you were reading another one is
+      // exactly what needs the reminder, even with the window in the foreground.
+      if (!isBackgrounded() && currentViewSessionId() === sessionId) return 'foreground'
       return fireNotification(title, body, sessionId, kind)
     }
 
@@ -640,31 +660,6 @@ window.__ModuleLoader__.load({
       ctrlOpenTitle: 'Ctrl+click to open file externally',
       ctrlOpen: 'Ctrl+click file → open in system app',
       ctrlOpenHelp: 'Hold Ctrl and click a generated file card or an inline file link to open it with the OS default application instead of the sidebar preview. Stored locally.',
-      bridgeTitle: 'External vision bridge (manual)',
-      bridgeDesc: 'Read an image with a web chat page you already have an account on — no API key, no automation of their site. This card builds the prompt, opens the page, and pulls the answer back; you do the two pastes.',
-      bridgeScene: 'Task template',
-      bridgeNote: 'Extra instructions (optional)',
-      bridgeHide: 'Hide this icon',
-      dockShow: 'Floating icon, bottom-right',
-      dockShowHelp: 'One click opens this bridge without going into Settings. Turn off if it covers something.',
-      bridgeNotePh: 'e.g. only the last two questions / keep the table layout',
-      bridgeScene_general: 'Read and interpret the image',
-      bridgeScene_exam: 'Grade a handwritten answer sheet',
-      bridgeScene_extract: 'Transcribe all text verbatim',
-      bridgeScene_chart: 'Read data out of a chart',
-      bridgeScene_error: 'Diagnose an error screenshot',
-      bridgeCopy: 'Copy prompt',
-      bridgeCopied: 'Prompt copied — paste it in the web page',
-      bridgeCopyFailed: 'Clipboard unavailable — copy the box text manually',
-      bridgeOpen: 'Open',
-      bridgeRead: 'Read answer back',
-      bridgeReadEmpty: 'Clipboard is empty — copy the reply on the web page first',
-      bridgeReadDone: 'Answer loaded below',
-      bridgeInsert: 'Insert into composer',
-      bridgeInserted: 'Inserted into the composer',
-      bridgeInsertFailed: 'Composer not found — the text is below, copy it manually',
-      bridgeAnswer: 'Answer from the web page',
-      bridgeSteps: 'Steps: 1) Copy prompt. 2) Open a site, drag the image in, paste the prompt. 3) Copy the reply, click Read answer back, then Insert into composer.',
       autoWake: 'Auto-continue after completion',
       testWake: 'Test auto-continue', wakeSent: 'Sent — watch this session continue on its own',
       autoWakeDesc: 'When a task produces an artifact or ends a workflow, append a message to continue it. Appears as a user bubble; needs this window open.',
@@ -724,6 +719,13 @@ window.__ModuleLoader__.load({
       citeTitle: 'Citation corner marks', citeDesc: 'Instructs the model to append a clickable source mark after sourced facts. Off by default.',
       citeFormat: 'mark format', citeFormat_superscript: 'Superscript [¹]', citeFormat_numeric: 'Number [1]', citeFormat_text: 'Label [source]',
       citeHelp: 'Injected into the system prompt every step, stronger than a rules file. The model must actually retrieve a source to cite it; generic knowledge is not marked.',
+      // prompt library
+      promptLibrary_title: 'Prompt library', promptLibrary_empty: 'No prompts yet — create one below.',
+      promptLibrary_send: 'Send', promptLibrary_edit: 'Edit', promptLibrary_delete: 'Delete',
+      promptLibrary_new: '+ New prompt', promptLibrary_titlePlaceholder: 'Title (optional)',
+      promptLibrary_textPlaceholder: 'Prompt text…', promptLibrary_save: 'Save', promptLibrary_cancel: 'Cancel',
+      promptLibrary_unnamed: 'Untitled', promptLibrary_saveFailed: 'Save failed — storage may be full',
+      promptLibrary_settingsTitle: 'Prompt library', promptLibrary_settingsHelp: 'Turning this off hides the composer entry; your prompts are kept.',
     }
     const zh = {
       nav: '工具箱',
@@ -758,31 +760,6 @@ window.__ModuleLoader__.load({
       ctrlOpenTitle: 'Ctrl+点击用外部软件打开文件',
       ctrlOpen: 'Ctrl+点击文件 → 用系统默认应用打开',
       ctrlOpenHelp: '按住 Ctrl 点击生成的文件卡片或正文里的文件链接，用系统默认应用打开，而不是在右侧栏预览。开关存在本地。',
-      bridgeTitle: '外接读图桥（手动）',
-      bridgeDesc: '用你已经有账号的网页对话读图——不需要 API Key，也不去自动化它们家的网站。这张卡负责生成提示词、打开网页、把回答捞回来，两次粘贴由你完成。',
-      bridgeScene: '任务模板',
-      bridgeNote: '补充要求（可留空）',
-      bridgeHide: '隐藏这个图标',
-      dockShow: '右下角悬浮图标',
-      dockShowHelp: '点一下就能打开这张桥，不用进设置。挡住东西时关掉它。',
-      bridgeNotePh: '例如：只看最后两题 / 保持表格结构',
-      bridgeScene_general: '解读这张图',
-      bridgeScene_exam: '批改手写答卷',
-      bridgeScene_extract: '逐字转录全部文字',
-      bridgeScene_chart: '读出图表数据',
-      bridgeScene_error: '诊断报错截图',
-      bridgeCopy: '复制提示词',
-      bridgeCopied: '提示词已复制——去网页里粘贴',
-      bridgeCopyFailed: '剪贴板不可用——请手动选中复制',
-      bridgeOpen: '打开',
-      bridgeRead: '读回回答',
-      bridgeReadEmpty: '剪贴板是空的——先在网页上复制它的回答',
-      bridgeReadDone: '回答已读进来，在下面',
-      bridgeInsert: '贴进输入框',
-      bridgeInserted: '已贴进输入框',
-      bridgeInsertFailed: '没找到输入框——文字在下面，手动复制',
-      bridgeAnswer: '网页回答',
-      bridgeSteps: '三步：① 复制提示词；② 打开网页、把图拖进去、粘贴提示词；③ 复制它的回答，点「读回回答」，再点「贴进输入框」。',
       autoWake: '完成后自动续作',
       testWake: '测试自动续作', wakeSent: '已发送——看本会话自己接着跑',
       autoWakeDesc: '任务产出文件或工作流结束时，自动追加一条消息让它继续。会显示一条用户气泡，且需要本窗口保持打开。',
@@ -842,6 +819,13 @@ window.__ModuleLoader__.load({
       citeTitle: '引用角标', citeDesc: '让模型在有出处的事实后附一个可点来源角标。默认关闭。',
       citeFormat: '角标格式', citeFormat_superscript: '上标 [¹]', citeFormat_numeric: '数字 [1]', citeFormat_text: '文字 [来源]',
       citeHelp: '每步注入系统提示词，比规则文件更稳。模型必须真检索到出处才会标；通用常识不标。',
+      // prompt library
+      promptLibrary_title: '提示词库', promptLibrary_empty: '还没有提示词，点下面新建',
+      promptLibrary_send: '发送', promptLibrary_edit: '编辑', promptLibrary_delete: '删除',
+      promptLibrary_new: '＋ 新建提示词', promptLibrary_titlePlaceholder: '标题（可留空）',
+      promptLibrary_textPlaceholder: '输入提示词正文…', promptLibrary_save: '保存', promptLibrary_cancel: '取消',
+      promptLibrary_unnamed: '未命名提示词', promptLibrary_saveFailed: '保存失败，可能存储已满',
+      promptLibrary_settingsTitle: '提示词库', promptLibrary_settingsHelp: '关掉后输入框里的提示词入口隐藏，数据不丢。',
     }
 
     // factory-level translator for runtime notifications / toolbar (no React hook here)
@@ -863,6 +847,166 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, padding: '7px 0' }
       }, h('span', null, label), node)
+    }
+
+    // =====================================================================
+    // Prompt library picker (composer input.right slot)
+    // =====================================================================
+    function PromptPicker({ inputActions, getSettings }) {
+      const settings = typeof getSettings === 'function' ? getSettings() : {}
+      const enabled = settings.promptOn !== false
+
+      const btnRef = useRef(null)
+      const menuRef = useRef(null)
+      const [open, setOpen] = useState(false)
+      const [items, setItems] = useState(() => readPrompts())
+      const [editing, setEditing] = useState(null)
+      const [highlight, setHighlight] = useState(0)
+      const [rev, setRev] = useState(promptsRevision)
+      const [draftTitle, setDraftTitle] = useState('')
+      const [draftText, setDraftText] = useState('')
+      const [hint, setHint] = useState('')
+      const [pos, setPos] = useState(null)
+
+      // Cross-window sync: storage events from another tab bump the revision.
+      useEffect(() => {
+        const timer = setInterval(() => {
+          if (rev !== promptsRevision) { setRev(promptsRevision); setItems(readPrompts()) }
+        }, 300)
+        return () => clearInterval(timer)
+      }, [rev])
+
+      useEffect(() => {
+        if (!hint) return undefined
+        const timer = setTimeout(() => setHint(''), 2000)
+        return () => clearTimeout(timer)
+      }, [hint])
+
+      // Position + outside-click + keyboard, active only while the menu is open.
+      useEffect(() => {
+        if (!open) return undefined
+        const place = () => {
+          const el = btnRef.current
+          if (!el) return
+          const rect = el.getBoundingClientRect()
+          setPos({ bottom: window.innerHeight - rect.top + 6, right: Math.max(8, window.innerWidth - rect.right) })
+        }
+        place()
+        const onOutside = (e) => {
+          if (menuRef.current && menuRef.current.contains(e.target)) return
+          if (btnRef.current && btnRef.current.contains(e.target)) return
+          setOpen(false)
+        }
+        const onKey = (e) => {
+          if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); if (btnRef.current) btnRef.current.focus(); return }
+          if (editing) return
+          if (e.key === 'ArrowDown') { e.preventDefault(); setHighlight(h => items.length ? (h + 1) % items.length : 0) }
+          else if (e.key === 'ArrowUp') { e.preventDefault(); setHighlight(h => items.length ? (h - 1 + items.length) % items.length : 0) }
+          else if (e.key === 'Enter') {
+            e.preventDefault()
+            const p = items[highlight]
+            if (p && inputActions) { inputActions.setDraft(p.text); setOpen(false) }
+          }
+        }
+        window.addEventListener('resize', place)
+        window.addEventListener('scroll', place, true)
+        document.addEventListener('pointerdown', onOutside)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          window.removeEventListener('resize', place)
+          window.removeEventListener('scroll', place, true)
+          document.removeEventListener('pointerdown', onOutside)
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [open, items, highlight, editing, inputActions])
+
+      const startNew = () => { setDraftTitle(''); setDraftText(''); setEditing({ id: '', createdAt: 0 }) }
+      const startEdit = (p) => { setDraftTitle(p.title || ''); setDraftText(p.text || ''); setEditing(p) }
+      const save = () => {
+        const text = (draftText || '').slice(0, 8000)
+        if (!text.trim()) { setHint(tv('promptLibrary_saveFailed')); return }
+        const title = (draftTitle || '').trim() || (tv('promptLibrary_unnamed') + ' ' + (items.length + 1))
+        const id = editing.id || (Date.now() + '-' + Math.random().toString(36).slice(2))
+        const createdAt = editing.createdAt || Date.now()
+        const row = { id, title, text, createdAt }
+        const next = items.some(p => p.id === id) ? items.map(p => p.id === id ? row : p) : [row, ...items]
+        if (!writePrompts(next)) { setHint(tv('promptLibrary_saveFailed')); return }
+        setItems(readPrompts()); setEditing(null)
+      }
+      const remove = (id) => {
+        writePrompts(items.filter(p => p.id !== id)); setItems(readPrompts()); setEditing(null)
+      }
+      const send = (p) => {
+        if (!inputActions) return
+        inputActions.setDraft(p.text)
+        inputActions.submit()
+        setOpen(false)
+      }
+
+      const fieldStyle = {
+        width: '100%', boxSizing: 'border-box', marginBottom: 6, padding: '5px 7px', borderRadius: 6,
+        border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))',
+        background: 'var(--dsw-alias-bg-layer-1, transparent)', color: 'inherit', fontFamily: 'inherit',
+      }
+      const miniBtn = { ...controlStyle, padding: '2px 7px', fontSize: 12 }
+      const menuStyle = {
+        position: 'fixed', zIndex: 100000,
+        ...(pos ? { bottom: pos.bottom, right: pos.right } : { bottom: 40, right: 12 }),
+        width: 340, maxHeight: 420, overflowY: 'auto', padding: 8, borderRadius: 10,
+        background: 'var(--dsw-alias-bg-overlay, #fff)',
+        color: 'var(--dsw-alias-label-primary, #1a1a1a)',
+        border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))',
+        boxShadow: '0 8px 28px rgba(0,0,0,.28)',
+      }
+
+      let body
+      if (editing) {
+        body = h('div', null,
+          h('input', { value: draftTitle, maxLength: 80, placeholder: tv('promptLibrary_titlePlaceholder'), onChange: e => setDraftTitle(e.target.value), style: fieldStyle }),
+          h('textarea', { value: draftText, maxLength: 8000, placeholder: tv('promptLibrary_textPlaceholder'), rows: 6, onChange: e => setDraftText(e.target.value), style: { ...fieldStyle, resize: 'vertical' } }),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+            h('button', { type: 'button', style: miniBtn, onClick: save }, tv('promptLibrary_save')),
+            h('button', { type: 'button', style: miniBtn, onClick: () => setEditing(null) }, tv('promptLibrary_cancel')),
+            editing.id ? h('button', { type: 'button', style: { ...miniBtn, marginLeft: 'auto', color: '#d44' }, onClick: () => remove(editing.id) }, tv('promptLibrary_delete')) : null
+          )
+        )
+      } else if (!items.length) {
+        body = h('div', { style: { padding: '8px 2px', color: 'var(--dsw-alias-label-secondary, #888)', fontSize: 12 } }, tv('promptLibrary_empty'))
+      } else {
+        body = h('div', null, items.slice(0, 10).map((p, i) =>
+          h('div', {
+            key: p.id,
+            onPointerDown: e => e.stopPropagation(),
+            onMouseEnter: () => setHighlight(i),
+            onClick: () => { if (inputActions) inputActions.setDraft(p.text); setOpen(false) },
+            style: { display: 'flex', alignItems: 'center', gap: 6, padding: '5px 6px', borderRadius: 6, cursor: 'pointer', background: i === highlight ? 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.06))' : 'transparent' },
+          },
+            h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 } }, p.title || p.text.slice(0, 30)),
+            h('button', { type: 'button', style: miniBtn, onPointerDown: e => e.stopPropagation(), onClick: e => { e.stopPropagation(); send(p) } }, tv('promptLibrary_send')),
+            h('button', { type: 'button', style: miniBtn, onPointerDown: e => e.stopPropagation(), onClick: e => { e.stopPropagation(); startEdit(p) } }, tv('promptLibrary_edit'))
+          )
+        ))
+      }
+
+      const menu = h('div', { ref: menuRef, style: menuStyle, onPointerDown: e => e.stopPropagation() },
+        h('div', { style: { fontWeight: 600, fontSize: 13, marginBottom: 6, display: 'flex', justifyContent: 'space-between' } },
+          h('span', null, tv('promptLibrary_title')),
+          !editing ? h('button', { type: 'button', style: miniBtn, onClick: startNew }, tv('promptLibrary_new')) : null
+        ),
+        hint ? h('div', { style: { color: '#d44', fontSize: 12, marginBottom: 6 } }, hint) : null,
+        body
+      )
+
+      if (!enabled) return null
+      return h('div', { style: { position: 'relative' } },
+        h('button', {
+          type: 'button', ref: btnRef, title: tv('promptLibrary_title'),
+          onPointerDown: e => { e.stopPropagation(); e.preventDefault() },
+          onClick: () => setOpen(v => !v),
+          style: { ...controlStyle, fontSize: 12, padding: '2px 8px' },
+        }, '📚 ' + tv('promptLibrary_title')),
+        open ? (ReactDOM && ReactDOM.createPortal ? ReactDOM.createPortal(menu, document.body) : menu) : null
+      )
     }
 
     function ToolboxSection({ useForm, setMode, setSubagent, setValue, testNotify, runTool, t }) {
@@ -904,53 +1048,7 @@ window.__ModuleLoader__.load({
         { key: 'tokenCostOn', msg: 'run_token_cost', desc: 'desc_token_cost' },
         { key: 'conflictsOn', msg: 'run_config_conflicts', desc: 'desc_config_conflicts' },
       ]
-      const [collapsed, setCollapsed] = useState({ master: true, notify: true, toolbar: true, tools: true, remote: true, cite: true, keys: true, bridge: true })
-      // external vision bridge state
-      const [bridgeScene, setBridgeScene] = useState('general')
-      const [bridgeNote, setBridgeNote] = useState('')
-      const [bridgeText, setBridgeText] = useState('')
-      const [bridgeHint, setBridgeHint] = useState('')
-      const [dockOn, setDockOn] = useState(dockOpen())
-      const buildBridgePrompt = () => {
-        const base = BRIDGE_PROMPTS[bridgeScene] || BRIDGE_PROMPTS.general
-        const extra = (bridgeNote || '').trim()
-        return extra ? base + '\n\n补充要求：' + extra : base
-      }
-      const copyBridgePrompt = async () => {
-        const text = buildBridgePrompt()
-        try {
-          if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('no clipboard')
-          await navigator.clipboard.writeText(text)
-          setBridgeHint(t('bridgeCopied'))
-        } catch (_) {
-          setBridgeText(text)
-          setBridgeHint(t('bridgeCopyFailed'))
-        }
-      }
-      const readBridgeAnswer = async () => {
-        try {
-          if (!navigator.clipboard || !navigator.clipboard.readText) throw new Error('no clipboard')
-          const text = await navigator.clipboard.readText()
-          if (!text || !text.trim()) { setBridgeHint(t('bridgeReadEmpty')); return }
-          setBridgeText(text)
-          setBridgeHint(t('bridgeReadDone'))
-        } catch (_) {
-          setBridgeHint(t('bridgeReadEmpty'))
-        }
-      }
-      const insertBridgeAnswer = () => {
-        if (!bridgeText) return
-        try {
-          const el = document.querySelector('[contenteditable="true"]')
-          if (!el) throw new Error('no composer')
-          el.focus()
-          const ok = document.execCommand('insertText', false, bridgeText)
-          if (!ok) throw new Error('insert failed')
-          setBridgeHint(t('bridgeInserted'))
-        } catch (_) {
-          setBridgeHint(t('bridgeInsertFailed'))
-        }
-      }
+      const [collapsed, setCollapsed] = useState({ master: true, notify: true, toolbar: true, tools: true, remote: true, cite: true, prompt: true, keys: true })
       const [ctrlOn, setCtrlOn] = useState(getCtrlOpenOn())
       const toggleCtrl = (v) => { setCtrlOpenOn(v); setCtrlOn(v) }
       const [pttOn, setPttOn] = useState(pttEnabled())
@@ -1106,7 +1204,8 @@ window.__ModuleLoader__.load({
           masterToggle('encodingOn', t('encodingOn')),
           masterToggle('tokenCostOn', t('tokenCostOn')),
           masterToggle('conflictsOn', t('conflictsOn')),
-          masterToggle('citeOn', t('citeTitle'))
+          masterToggle('citeOn', t('citeTitle')),
+          masterToggle('promptOn', t('promptLibrary_title'))
         )),
         // ---- card 1: task notifications ----
         cardSection('notify', '🔔', t('notifyTitle'), h('div', null,
@@ -1268,6 +1367,14 @@ window.__ModuleLoader__.load({
           }, CITE_FORMAT_KEYS.map((k) => h('option', { key: k, value: k }, t('citeFormat_' + k)))), true),
           h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, #888)', paddingTop: 6, lineHeight: '16px' } }, t('citeHelp'))
         )),
+        // ---- card: prompt library (master switch only) ----
+        cardSection('prompt', '📚', t('promptLibrary_settingsTitle'), h('div', null,
+          groupDesc(t('promptLibrary_settingsHelp')),
+          cardRow(t('promptLibrary_title'), h(Switch, {
+            checked: on('promptOn', true), disabled: !writable,
+            onChange: (v) => setValue('promptOn', v), label: t('promptLibrary_title'),
+          }), true)
+        )),
         // ---- card 6: shortcuts (all default OFF) ----
         cardSection('keys', '⌨️', t('keysTitle'), h('div', null,
           groupDesc(t('keysDesc')),
@@ -1285,62 +1392,6 @@ window.__ModuleLoader__.load({
           })),
           h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, #888)', paddingTop: 6, lineHeight: '16px' } }, t('ctrlOpenHelp'))
         )),
-        // ---- card 8: external vision bridge (manual) ----
-        cardSection('bridge', '🧿', t('bridgeTitle'), h('div', null,
-          groupDesc(t('bridgeDesc')),
-          cardRow(t('dockShow'), h(Switch, {
-            checked: dockOn,
-            onChange: (v) => { setDockOpen(v); setDockOn(v) },
-            label: t('dockShowHelp'),
-          }), true),
-          cardRow(t('bridgeScene'), h('select', {
-            value: bridgeScene,
-            onChange: (e) => setBridgeScene(e.target.value),
-            style: controlStyle,
-          }, Object.keys(BRIDGE_PROMPTS).map((k) => h('option', { key: k, value: k }, t('bridgeScene_' + k)))), true),
-          h('div', { style: { paddingTop: 8 } },
-            h('div', { style: { fontSize: 12, paddingBottom: 4 } }, t('bridgeNote')),
-            h('textarea', {
-              value: bridgeNote,
-              onChange: (e) => setBridgeNote(e.target.value),
-              placeholder: t('bridgeNotePh'),
-              rows: 2,
-              style: {
-                width: '100%', boxSizing: 'border-box', fontSize: 12, padding: '6px 8px',
-                borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))',
-                background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.04))',
-                color: 'var(--dsw-alias-label-primary, #1a1a1a)',
-                resize: 'vertical', fontFamily: 'inherit',
-              },
-            })),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, paddingTop: 10, flexWrap: 'wrap' } },
-            h('button', { type: 'button', onClick: copyBridgePrompt, style: primaryBtn }, t('bridgeCopy')),
-            h('button', { type: 'button', onClick: readBridgeAnswer, style: controlStyle }, t('bridgeRead')),
-            h('button', { type: 'button', onClick: insertBridgeAnswer, disabled: !bridgeText, style: controlStyle }, t('bridgeInsert')),
-            bridgeHint ? h('span', { style: { fontSize: 11, opacity: .75 } }, bridgeHint) : null),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, paddingTop: 8, flexWrap: 'wrap' } },
-            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, #888)' } }, t('bridgeOpen')),
-            ...BRIDGE_SITES.map((s) => h('button', {
-              key: s.key, type: 'button',
-              onClick: () => window.open(s.url, '_blank', 'noopener,noreferrer'),
-              style: controlStyle,
-            }, s.label))),
-          bridgeText
-            ? h('div', { style: { paddingTop: 8 } },
-                h('div', { style: { fontSize: 12, paddingBottom: 4 } }, t('bridgeAnswer')),
-                h('textarea', {
-                  value: bridgeText, readOnly: true, rows: 4,
-                  style: {
-                    width: '100%', boxSizing: 'border-box', fontSize: 12, padding: '6px 8px',
-                    borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))',
-                    background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.04))',
-                    color: 'var(--dsw-alias-label-primary, #1a1a1a)',
-                    resize: 'vertical', fontFamily: 'inherit',
-                  },
-                }))
-            : null,
-          h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, #888)', paddingTop: 8, lineHeight: '16px' } }, t('bridgeSteps'))
-        )),
       )
     }
 
@@ -1348,156 +1399,6 @@ window.__ModuleLoader__.load({
     // floating toolbar component
     // =====================================================================
     // ---------------------------------------------------------------------
-    // Floating dock (shell.overlay): one click opens the external-vision bridge
-    // without walking into Settings. Same three steps, just closer.
-    // ---------------------------------------------------------------------
-    const DOCK_KEY = 'dsh-toolbox.bridgeDock'
-    const dockListeners = new Set()
-    function dockOpen() { try { return localStorage.getItem(DOCK_KEY) !== 'off' } catch (_) { return true } }
-    function setDockOpen(v) {
-      try { localStorage.setItem(DOCK_KEY, v ? 'on' : 'off') } catch (_) {}
-      for (const fn of dockListeners) { try { fn() } catch (_) {} }
-    }
-
-    function bridgeBuild(scene, note) {
-      const base = BRIDGE_PROMPTS[scene] || BRIDGE_PROMPTS.general
-      const extra = (note || '').trim()
-      return extra ? base + '\n\n补充要求：' + extra : base
-    }
-    async function bridgeWrite(text) {
-      if (!navigator.clipboard || !navigator.clipboard.writeText) return false
-      try { await navigator.clipboard.writeText(text); return true } catch (_) { return false }
-    }
-    async function bridgeReadClipboard() {
-      if (!navigator.clipboard || !navigator.clipboard.readText) return null
-      try { const t = await navigator.clipboard.readText(); return t && t.trim() ? t : null } catch (_) { return null }
-    }
-    function bridgeInsert(text) {
-      try {
-        const el = document.querySelector('[contenteditable="true"]')
-        if (!el) return false
-        el.focus()
-        return document.execCommand('insertText', false, text) === true
-      } catch (_) { return false }
-    }
-
-    function BridgeDock() {
-      const [open, setOpen] = useState(false)
-      const [scene, setScene] = useState('general')
-      const [note, setNote] = useState('')
-      const [text, setText] = useState('')
-      const [hint, setHint] = useState('')
-
-      useEffect(() => {
-        if (!open) return undefined
-        const onKey = (e) => { if (e.key === 'Escape') setOpen(false) }
-        window.addEventListener('keydown', onKey, true)
-        return () => window.removeEventListener('keydown', onKey, true)
-      }, [open])
-
-      const [, bumpDock] = useState(0)
-      useEffect(() => {
-        const fn = () => bumpDock((n) => n + 1)
-        dockListeners.add(fn)
-        return () => dockListeners.delete(fn)
-      }, [])
-
-      const doCopy = async () => {
-        const ok = await bridgeWrite(bridgeBuild(scene, note))
-        setHint(tv(ok ? 'bridgeCopied' : 'bridgeCopyFailed'))
-        if (!ok) setText(bridgeBuild(scene, note))
-      }
-      const doRead = async () => {
-        const got = await bridgeReadClipboard()
-        if (!got) { setHint(tv('bridgeReadEmpty')); return }
-        setText(got)
-        setHint(tv('bridgeReadDone'))
-      }
-      const doInsert = () => {
-        if (!text) return
-        setHint(tv(bridgeInsert(text) ? 'bridgeInserted' : 'bridgeInsertFailed'))
-      }
-
-      const panel = h('div', {
-        style: {
-          width: 320,
-          maxHeight: 'min(70vh, 520px)',
-          overflowY: 'auto',
-          padding: '12px 14px',
-          borderRadius: 12,
-          background: 'var(--dsw-alias-bg-overlay, #ffffff)',
-          color: 'var(--dsw-alias-label-primary, #1a1a1a)',
-          border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))',
-          boxShadow: '0 12px 32px rgba(0,0,0,.22)',
-          fontSize: 12.5,
-          lineHeight: 1.6,
-        },
-      },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 } },
-          h('strong', { style: { fontSize: 13 } }, tv('bridgeTitle')),
-          h('button', {
-            type: 'button',
-            title: tv('bridgeHide'),
-            onClick: () => { setDockOpen(false); setOpen(false) },
-            style: { border: 'none', background: 'transparent', cursor: 'pointer', color: 'inherit', opacity: .55, fontSize: 12 },
-          }, '×')
-        ),
-        h('div', { style: { opacity: .72, marginBottom: 8, fontSize: 11.5 } }, tv('bridgeDesc')),
-        h('select', {
-          value: scene,
-          onChange: (e) => setScene(e.target.value),
-          style: { width: '100%', padding: '5px 7px', marginBottom: 6, borderRadius: 7, border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))', background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.04))', color: 'inherit', fontSize: 12 },
-        }, Object.keys(BRIDGE_PROMPTS).map((k) => h('option', { key: k, value: k }, tv('bridgeScene_' + k)))),
-        h('input', {
-          value: note,
-          placeholder: tv('bridgeNote'),
-          onChange: (e) => setNote(e.target.value),
-          style: { width: '100%', padding: '5px 7px', marginBottom: 8, borderRadius: 7, border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))', background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.04))', color: 'inherit', fontSize: 12 },
-        }),
-        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 } },
-          h('button', { type: 'button', onClick: doCopy, style: { padding: '5px 10px', borderRadius: 7, border: 'none', cursor: 'pointer', background: 'var(--dsw-alias-brand-primary, #3f7fbf)', color: '#fff', fontSize: 12, fontWeight: 600 } }, tv('bridgeCopy')),
-          h('button', { type: 'button', onClick: doRead, style: { padding: '5px 10px', borderRadius: 7, cursor: 'pointer', border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))', background: 'transparent', color: 'inherit', fontSize: 12 } }, tv('bridgeRead')),
-          h('button', { type: 'button', onClick: doInsert, disabled: !text, style: { padding: '5px 10px', borderRadius: 7, cursor: text ? 'pointer' : 'not-allowed', border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))', background: 'transparent', color: 'inherit', fontSize: 12, opacity: text ? 1 : .45 } }, tv('bridgeInsert'))
-        ),
-        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 } },
-          BRIDGE_SITES.map((s) => h('button', {
-            key: s.key,
-            type: 'button',
-            onClick: () => window.open(s.url, '_blank', 'noopener,noreferrer'),
-            style: { padding: '4px 9px', borderRadius: 999, cursor: 'pointer', border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))', background: 'transparent', color: 'inherit', fontSize: 11.5 },
-          }, s.label))
-        ),
-        text ? h('textarea', {
-          value: text,
-          onChange: (e) => setText(e.target.value),
-          rows: 6,
-          style: { width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: 7, border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))', background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.04))', color: 'inherit', fontSize: 12, fontFamily: 'inherit', resize: 'vertical' },
-        }) : null,
-        hint ? h('div', { style: { marginTop: 6, fontSize: 11.5, opacity: .78 } }, hint) : null
-      )
-
-      if (!dockVisible()) return null
-
-      return h('div', {
-        style: { position: 'fixed', right: 18, bottom: 18, zIndex: 40, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 10 },
-      },
-        open ? panel : null,
-        h('button', {
-          type: 'button',
-          title: tv('bridgeTitle'),
-          onClick: () => setOpen(!open),
-          style: {
-            width: 42, height: 42, borderRadius: 999, cursor: 'pointer',
-            border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.18))',
-            background: 'var(--dsw-alias-brand-primary, #3f7fbf)',
-            color: '#fff', fontSize: 19, lineHeight: 1,
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            boxShadow: '0 6px 18px rgba(0,0,0,.28)',
-          },
-        }, open ? '×' : '🧿')
-      )
-    }
-    let dockVisible = () => true
 
     function SelectionToolbar({ dismiss, readText, clearSelection, inputActions, getSettings }) {
       const s = normalizeToolbar(getSettings ? getSettings() : null)
@@ -1591,6 +1492,13 @@ window.__ModuleLoader__.load({
         const cfg = () => (form.getSnapshot() && form.getSnapshot().value) || {}
         currentChime = () => (CHIME_KEYS.indexOf(cfg().chime) >= 0 ? cfg().chime : 'dual')
         notifyJumpOn = () => cfg().notifyJump !== false
+        // Prompt library: cross-window sync — another tab writing the same
+        // localStorage key bumps a revision the picker polls.
+        ctx.effect(() => {
+          const onStorage = (e) => { if (e && e.key === PROMPTS_KEY) promptsRevision += 1 }
+          window.addEventListener('storage', onStorage)
+          return () => window.removeEventListener('storage', onStorage)
+        }, 'dsh-toolbox-gjkt: prompts storage sync')
         voicePttOn = () => pttEnabled()
         awaitNotifyOn = () => getAwaitNotifyOn()
         ctrlOpenOn = () => getCtrlOpenOn()
@@ -1690,14 +1598,16 @@ window.__ModuleLoader__.load({
           return { getSettings: () => form.getSnapshot().value }
         }
 
-        // floating dock for the external-vision bridge (bottom-right, frame overlay)
-        dockVisible = () => dockOpen()
-        try {
-          ctx.slots.inject('shell.overlay', () => ctx.slots.register(
-            { name: 'shell.overlay', id: 'toolbox-bridge-dock', order: 50 },
-            BridgeDock
-          ))
-        } catch (e) { console.warn('[dsh-toolbox-gjkt] bridge dock unavailable', e) }
+        // prompt library entry in the composer tool row (before submit)
+        function faceForPrompts() {
+          return { getSettings: () => form.getSnapshot().value }
+        }
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register(
+          { name: 'conversation.input.right', id: 'toolbox-prompts', order: 10, inject: faceForPrompts },
+          PromptPicker
+        ))
+
+        notifyCtx = ctx
 
         // task notification event listeners
         if (typeof window.Notification !== 'undefined') {
@@ -1730,7 +1640,7 @@ window.__ModuleLoader__.load({
                   }
                 } else if (ev.type === 'tool-workflow/run-end') {
                   st.workflows.add(String((ev.data && ev.data.stopReason) || 'completed'))
-                }
+                  }
               }
             } catch (e) { console.warn('[dsh-toolbox-gjkt] collect error', e) }
           }

@@ -5,6 +5,7 @@
         notifyOn: true
         toolbarOn: true
         autoWakeOn: false
+        promptOn: true
         mode: background
         subagent: false
         chime: dual
