@@ -725,6 +725,7 @@ window.__ModuleLoader__.load({
       promptLibrary_new: '+ New prompt', promptLibrary_titlePlaceholder: 'Title (optional)',
       promptLibrary_textPlaceholder: 'Prompt text…', promptLibrary_save: 'Save', promptLibrary_cancel: 'Cancel',
       promptLibrary_unnamed: 'Untitled', promptLibrary_saveFailed: 'Save failed — storage may be full',
+      promptLibrary_dragSort: 'Drag to sort',
       promptLibrary_settingsTitle: 'Prompt library', promptLibrary_settingsHelp: 'Turning this off hides the composer entry; your prompts are kept.',
     }
     const zh = {
@@ -825,6 +826,7 @@ window.__ModuleLoader__.load({
       promptLibrary_new: '＋ 新建提示词', promptLibrary_titlePlaceholder: '标题（可留空）',
       promptLibrary_textPlaceholder: '输入提示词正文…', promptLibrary_save: '保存', promptLibrary_cancel: '取消',
       promptLibrary_unnamed: '未命名提示词', promptLibrary_saveFailed: '保存失败，可能存储已满',
+      promptLibrary_dragSort: '拖动排序',
       promptLibrary_settingsTitle: '提示词库', promptLibrary_settingsHelp: '关掉后输入框里的提示词入口隐藏，数据不丢。',
     }
 
@@ -867,6 +869,9 @@ window.__ModuleLoader__.load({
       const [draftText, setDraftText] = useState('')
       const [hint, setHint] = useState('')
       const [pos, setPos] = useState(null)
+      const [dragIndex, setDragIndex] = useState(-1)
+      const [overIndex, setOverIndex] = useState(-1)
+      const dragArmedRef = useRef(-1)
 
       // Cross-window sync: storage events from another tab bump the revision.
       useEffect(() => {
@@ -933,6 +938,14 @@ window.__ModuleLoader__.load({
         if (!writePrompts(next)) { setHint(tv('promptLibrary_saveFailed')); return }
         setItems(readPrompts()); setEditing(null)
       }
+      const reorder = (from, to) => {
+        if (from < 0 || to < 0 || from === to || from >= items.length || to >= items.length) return
+        const next = items.slice()
+        const [moved] = next.splice(from, 1)
+        next.splice(to, 0, moved)
+        if (!writePrompts(next)) { setHint(tv('promptLibrary_saveFailed')); return }
+        setItems(readPrompts()); setHighlight(to)
+      }
       const remove = (id) => {
         writePrompts(items.filter(p => p.id !== id)); setItems(readPrompts()); setEditing(null)
       }
@@ -973,15 +986,37 @@ window.__ModuleLoader__.load({
       } else if (!items.length) {
         body = h('div', { style: { padding: '8px 2px', color: 'var(--dsw-alias-label-secondary, #888)', fontSize: 12 } }, tv('promptLibrary_empty'))
       } else {
-        body = h('div', null, items.slice(0, 10).map((p, i) =>
+        body = h('div', null, items.map((p, i) =>
           h('div', {
             key: p.id,
             onPointerDown: e => e.stopPropagation(),
             onMouseEnter: () => setHighlight(i),
             onClick: () => { if (inputActions) inputActions.setDraft(p.text); setOpen(false) },
-            style: { display: 'flex', alignItems: 'center', gap: 6, padding: '5px 6px', borderRadius: 6, cursor: 'pointer', background: i === highlight ? 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.06))' : 'transparent' },
+            onDragOver: dragArmedRef.current < 0 ? undefined : e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (overIndex !== i) setOverIndex(i) },
+            onDrop: dragArmedRef.current < 0 ? undefined : e => { e.preventDefault(); e.stopPropagation(); reorder(dragArmedRef.current, i); dragArmedRef.current = -1; setDragIndex(-1); setOverIndex(-1) },
+            style: {
+              display: 'flex', alignItems: 'center', gap: 6, padding: '5px 6px', borderRadius: 6, cursor: 'pointer',
+              background: i === highlight ? 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.06))' : 'transparent',
+              boxShadow: dragIndex >= 0 && overIndex === i && dragIndex !== i ? 'inset 0 2px 0 var(--dsw-alias-accent, #4a90d9)' : 'none',
+              opacity: dragIndex === i ? 0.45 : 1,
+            },
           },
-            h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 } }, p.title || p.text.slice(0, 30)),
+            h('span', {
+              draggable: true,
+              title: tv('promptLibrary_dragSort'),
+              onPointerDown: e => { e.stopPropagation(); dragArmedRef.current = i },
+              onDragStart: e => {
+                e.stopPropagation()
+                dragArmedRef.current = i
+                setDragIndex(i)
+                e.dataTransfer.effectAllowed = 'move'
+                try { e.dataTransfer.setData('text/plain', String(i)) } catch (_) {}
+              },
+              onDragEnd: () => { dragArmedRef.current = -1; setDragIndex(-1); setOverIndex(-1) },
+              onClick: e => e.stopPropagation(),
+              style: { flex: '0 0 auto', cursor: 'grab', color: 'var(--dsw-alias-label-secondary, #999)', fontSize: 13, padding: '0 2px', userSelect: 'none', lineHeight: 1 },
+            }, '⠿'),
+            h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 } }, p.title || p.text.slice(0, 30)),
             h('button', { type: 'button', style: miniBtn, onPointerDown: e => e.stopPropagation(), onClick: e => { e.stopPropagation(); send(p) } }, tv('promptLibrary_send')),
             h('button', { type: 'button', style: miniBtn, onPointerDown: e => e.stopPropagation(), onClick: e => { e.stopPropagation(); startEdit(p) } }, tv('promptLibrary_edit'))
           )
@@ -993,6 +1028,9 @@ window.__ModuleLoader__.load({
           h('span', null, tv('promptLibrary_title')),
           !editing ? h('button', { type: 'button', style: miniBtn, onClick: startNew }, tv('promptLibrary_new')) : null
         ),
+        !editing && items.length > 1
+          ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, #888)', marginBottom: 6 } }, tv('promptLibrary_dragSort'))
+          : null,
         hint ? h('div', { style: { color: '#d44', fontSize: 12, marginBottom: 6 } }, hint) : null,
         body
       )
